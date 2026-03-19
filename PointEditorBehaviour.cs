@@ -42,6 +42,20 @@ namespace PointEditor
         private const string SUB_PASS = "pass";
         private const string SUB_STAY = "stay";
 
+        // ── Точки взаимодействия ─────────────────────────────────────────────
+        private List<InteractPointData> _interactPoints     = new List<InteractPointData>();
+        private int                     _nextInteractIndex  = 1;
+        private InteractPointData       _nearestInteract;
+        private float                   _nearestInteractDist = float.MaxValue;
+        private int                     _menuInteractSelIdx  = -1;
+        private Vector2                 _menuInteractScroll  = Vector2.zero;
+
+        // ── Панель ввода: точка взаимодействия ──────────────────────────────
+        private bool   _interactInputMode    = false;
+        private string _interactInputDesc    = "";
+        private string _interactInputRadius  = "3";
+        private bool   _interactInputOneShot = true;
+
         // ── Ожидающая позиция (общая для обоих типов) ────────────────────────
         private Vector3 _pendingPos;
         private bool    _pendingOnNav;
@@ -60,12 +74,15 @@ namespace PointEditor
         private bool      _subInputFocus   = false;
         private PointData _subPendingParent = null;
 
-        // ── Меню саб-точек ───────────────────────────────────────────────────
+        // ── Меню саб-точек / взаимодействий ─────────────────────────────────
         private bool               _menuMode        = false;
         private PointData          _menuParent      = null;
         private List<SubPointData> _menuSubs        = new List<SubPointData>();
         private int                _menuSelectedIdx = -1;
         private Vector2            _menuScroll      = Vector2.zero;
+
+        private enum MenuTab { SubPoints, Interact }
+        private MenuTab _menuTab = MenuTab.SubPoints;
 
         // ── GUI ──────────────────────────────────────────────────────────────
         private GUIStyle _labelStyle;
@@ -94,10 +111,15 @@ namespace PointEditor
         private Material _matRed;
         private Material _matYellow;
         private Material _matWhite;     // под прицелом (looked at)
-        private Material _matCyan;      // sub "pass"
-        private Material _matCyanNear;  // sub "pass" nearest / selected
-        private Material _matPink;      // sub "stay"
-        private Material _matPinkNear;  // sub "stay" nearest / selected
+        private Material _matCyan;         // sub "pass"
+        private Material _matCyanNear;    // sub "pass" nearest / selected
+        private Material _matPink;        // sub "stay"
+        private Material _matPinkNear;    // sub "stay" nearest / selected
+        private Material _matOrange;      // interact point
+        private Material _matOrangeNear;  // interact point nearest / selected
+
+        // ── Прицел: взаимодействие ───────────────────────────────────────────
+        private InteractPointData _lookedAtInteract;
 
         private const float SPHERE_SCALE     = 0.5f;
         private const float SUB_SPHERE_SCALE = 0.32f;
@@ -114,8 +136,10 @@ namespace PointEditor
             _matWhite    = MakeMat(new Color(1f,   1f,    1f,    1f));
             _matCyan     = MakeMat(new Color(0.0f, 0.85f, 1f,    0.85f));
             _matCyanNear = MakeMat(new Color(1f,   0.7f,  0.0f,  1f));
-            _matPink     = MakeMat(new Color(1f,   0.2f,  0.85f, 0.9f));
-            _matPinkNear = MakeMat(new Color(1f,   0.7f,  0.0f,  1f));
+            _matPink        = MakeMat(new Color(1f,   0.2f,  0.85f, 0.9f));
+            _matPinkNear    = MakeMat(new Color(1f,   0.7f,  0.0f,  1f));
+            _matOrange      = MakeMat(new Color(1f,   0.55f, 0.0f,  0.9f));
+            _matOrangeNear  = MakeMat(new Color(1f,   0.82f, 0.2f,  1f));
         }
 
         // ═══════════════════════════════════════════════════════════════════════
@@ -131,7 +155,7 @@ namespace PointEditor
             string mapId = gw.LocationId?.ToLower() ?? "";
             if (mapId != _currentMapId) LoadMap(mapId);
 
-            bool anyPanel = _inputMode || _subInputMode || _menuMode;
+            bool anyPanel = _inputMode || _subInputMode || _menuMode || _interactInputMode;
             if (!anyPanel)
             {
                 if (Plugin.KeyToggle.Value.IsDown())        Toggle();
@@ -163,6 +187,15 @@ namespace PointEditor
             {
                 float d = Vector3.Distance(playerPos, s.Position);
                 if (d < _nearestSubDist) { _nearestSubDist = d; _nearestSub = s; }
+            }
+
+            // ── Ближайшая точка взаимодействия ───────────────────────────────
+            _nearestInteract     = null;
+            _nearestInteractDist = float.MaxValue;
+            foreach (var ip in _interactPoints)
+            {
+                float d = Vector3.Distance(playerPos, ip.Position);
+                if (d < _nearestInteractDist) { _nearestInteractDist = d; _nearestInteract = ip; }
             }
 
             // ── Подсветка сфер основных точек ────────────────────────────────
@@ -202,6 +235,17 @@ namespace PointEditor
                     rend.material = isStay ? _matPink : _matCyan;
             }
 
+            // ── Подсветка сфер точек взаимодействия ─────────────────────────
+            foreach (var ip in _interactPoints)
+            {
+                if (ip.Sphere == null) continue;
+                var rend = ip.Sphere.GetComponent<Renderer>();
+                if (rend == null) continue;
+                bool isLooked  = (ip == _lookedAtInteract);
+                bool isNearest = (ip == _nearestInteract && _nearestInteractDist < DELETE_DIST);
+                rend.material = (isLooked || isNearest) ? _matOrangeNear : _matOrange;
+            }
+
             // ── Лейблы основных точек ────────────────────────────────────────
             foreach (var p in _points)
             {
@@ -238,6 +282,24 @@ namespace PointEditor
                                    + (s.OnNavMesh ? "" : "\n! NavMesh"));
                 }
             }
+
+            // ── Лейблы точек взаимодействия ──────────────────────────────────
+            foreach (var ip in _interactPoints)
+            {
+                if (ip.Label == null) continue;
+                float dist   = Vector3.Distance(playerPos, ip.Position);
+                bool inRange = dist <= LABEL_DIST;
+                ip.Label.Visible = inRange && _visible;
+                if (inRange)
+                {
+                    string oneShotStr = ip.OneShot ? "  [1x]" : "  [N]";
+                    string targetStr  = !string.IsNullOrEmpty(ip.TargetName)
+                        ? $"\n⚡ {ip.TargetName}"
+                        : "\n? не привязано";
+                    ip.Label.SetText($"[!] {ip.Description}\n{dist:F1}м  r={ip.SearchRadius:F1}м{oneShotStr}{targetStr}"
+                                   + (ip.OnNavMesh ? "" : "\n! NavMesh"));
+                }
+            }
         }
 
         // ═══════════════════════════════════════════════════════════════════════
@@ -245,9 +307,10 @@ namespace PointEditor
         {
             InitStyles();
 
-            if (_inputMode)    { DrawPointInputPanel(); return; }
-            if (_subInputMode) { DrawSubInputPanel();   return; }
-            if (_menuMode)     { DrawSubMenu();         return; }
+            if (_inputMode)         { DrawPointInputPanel();   return; }
+            if (_subInputMode)      { DrawSubInputPanel();     return; }
+            if (_menuMode)          { DrawSubMenu();           return; }
+            if (_interactInputMode) { DrawInteractInputPanel(); return; }
 
             if (!_visible) return;
             var gw = Singleton<GameWorld>.Instance;
@@ -258,7 +321,7 @@ namespace PointEditor
             GUI.Box(new Rect(bx - 4, by - 4, 360f, 178f), "");
 
             string mapLine = _currentMapId != null
-                ? $"Карта: {_currentMapId}  |  Точек: {_points.Count}  |  Саб: {_subPoints.Count}"
+                ? $"Карта: {_currentMapId}  |  Точек: {_points.Count}  |  Саб: {_subPoints.Count}  |  Взаим: {_interactPoints.Count}"
                 : "Вне рейда";
             GUI.Label(new Rect(bx, by,       340f, 20f), mapLine, _helpStyle);
 
@@ -307,6 +370,14 @@ namespace PointEditor
                 GUI.Label(new Rect(bx, by + 130f, 340f, 20f),
                     "[F11] удалить ближайшую саб-точку (< 5м)", _helpStyle);
 
+            // F10 — взаимодействия (подсказка)
+            if (_interactPoints.Count > 0)
+                GUI.Label(new Rect(bx, by + 148f, 340f, 20f),
+                    $"[F10] → вкладка Взаимодействия ({_interactPoints.Count} шт.)", _helpStyle);
+            else
+                GUI.Label(new Rect(bx, by + 148f, 340f, 20f),
+                    "[F10] → вкладка Взаимодействия (добавить рубильник и т.п.)", _helpStyle);
+
             if (Time.time < _statusUntil)
                 GUI.Label(new Rect(bx, by - 26f, 420f, 22f), _statusMsg, _helpStyle);
         }
@@ -338,6 +409,15 @@ namespace PointEditor
             const float PT_BTN_H     = 26f;
             const float NEAR_DIST    = 25f;   // считается "рядом"
 
+            // ── Быстрый хак: если нажат Esc — закрыть ────────────────────────
+            // (обработка ниже дублирует, но нужна до расчёта layout)
+
+            if (_menuTab == MenuTab.Interact)
+            {
+                DrawInteractTab(PAD, ITEM_H, MAX_LIST_H, PT_BTN_H);
+                return;
+            }
+
             var    gw        = Singleton<GameWorld>.Instance;
             Vector3 playerPos = gw?.MainPlayer?.Position ?? Vector3.zero;
 
@@ -366,10 +446,27 @@ namespace PointEditor
 
             float fy = my + PAD;
 
-            // ── Заголовок ────────────────────────────────────────────────────
+            // ── Заголовок + вкладки ──────────────────────────────────────────
             string parentName = _menuParent != null ? $"«{_menuParent.ZoneName}»" : "—";
-            GUI.Label(new Rect(mx + PAD, fy, mw - PAD * 2, 22f),
-                $"Меню саб-точек — {parentName}  ({_menuSubs.Count} шт.)", _helpStyle);
+            GUI.Label(new Rect(mx + PAD, fy, mw - PAD * 4 - 280f, 22f),
+                $"Меню — {parentName}", _helpStyle);
+
+            // Вкладки: [Саб-точки] [Взаимодействия]
+            Color prevBGTab = GUI.backgroundColor;
+            _btnSolidStyle.normal.textColor = _btnSolidStyle.hover.textColor =
+            _btnSolidStyle.active.textColor = _btnSolidStyle.focused.textColor = Color.black;
+
+            GUI.backgroundColor = (_menuTab == MenuTab.SubPoints)
+                ? new Color(0f, 0.7f, 1f) : new Color(0.45f, 0.45f, 0.45f);
+            if (GUI.Button(new Rect(mx + mw - PAD - 280f, fy, 136f, 22f), "Саб-точки", _btnSolidStyle))
+                _menuTab = MenuTab.SubPoints;
+
+            GUI.backgroundColor = (_menuTab == MenuTab.Interact)
+                ? new Color(1f, 0.55f, 0f) : new Color(0.45f, 0.45f, 0.45f);
+            if (GUI.Button(new Rect(mx + mw - PAD - 140f, fy, 140f, 22f), "Взаимодействия", _btnSolidStyle))
+                _menuTab = MenuTab.Interact;
+
+            GUI.backgroundColor = prevBGTab;
             fy += 26f;
 
             // ── Переключатель родительской точки ─────────────────────────────
@@ -832,6 +929,15 @@ namespace PointEditor
                 s.Sphere = CreateSphere(s.Position, SUB_SPHERE_SCALE, $"PES_{s.Id}");
                 s.Label  = BillboardLabel.Create(s.Position, s.Sphere.transform);
             }
+
+            _interactPoints    = InteractPointDatabase.Load(mapId);
+            _nextInteractIndex = 1;
+            foreach (var ip in _interactPoints)
+            {
+                if (ParseTrailingInt(ip.Id, out int n) && n >= _nextInteractIndex) _nextInteractIndex = n + 1;
+                ip.Sphere = CreateSphere(ip.Position, SPHERE_SCALE * 0.85f, $"PEI_{ip.Id}");
+                ip.Label  = BillboardLabel.Create(ip.Position, ip.Sphere.transform);
+            }
         }
 
         /// <summary>
@@ -893,6 +999,17 @@ namespace PointEditor
                 float dot = Vector3.Dot(toS.normalized, camFwd);
                 if (dot > bestSubDot) { bestSubDot = dot; _lookedAtSub = s; }
             }
+
+            _lookedAtInteract = null;
+            float bestInteractDot = LOOKAT_DOT;
+            foreach (var ip in _interactPoints)
+            {
+                if (ip.Sphere == null) continue;
+                Vector3 toI = (ip.Position + Vector3.up * (SPHERE_SCALE * 0.43f)) - camPos;
+                if (toI.magnitude > LOOKAT_DIST) continue;
+                float dot = Vector3.Dot(toI.normalized, camFwd);
+                if (dot > bestInteractDot) { bestInteractDot = dot; _lookedAtInteract = ip; }
+            }
         }
 
         /// <summary>Парсит последнее число из строки вида "custom_bigmap_7" → 7.</summary>
@@ -906,24 +1023,29 @@ namespace PointEditor
 
         private void UnloadMap()
         {
-            foreach (var p in _points)    DestroySphere(p);
-            foreach (var s in _subPoints) DestroySubSphere(s);
+            foreach (var p  in _points)        DestroySphere(p);
+            foreach (var s  in _subPoints)     DestroySubSphere(s);
+            foreach (var ip in _interactPoints) DestroyInteractSphere(ip);
             _points.Clear();
             _subPoints.Clear();
-            _inputMode    = false;
-            _subInputMode = false;
-            _menuMode     = false;
-            _currentMapId = null;
+            _interactPoints.Clear();
+            _inputMode         = false;
+            _subInputMode      = false;
+            _menuMode          = false;
+            _interactInputMode = false;
+            _currentMapId      = null;
         }
 
         // ── Переключение видимости ────────────────────────────────────────────
         private void Toggle()
         {
             _visible = !_visible;
-            foreach (var p in _points)
-                if (p.Sphere != null) p.Sphere.SetActive(_visible);
-            foreach (var s in _subPoints)
-                if (s.Sphere != null) s.Sphere.SetActive(_visible);
+            foreach (var p  in _points)
+                if (p.Sphere  != null) p.Sphere.SetActive(_visible);
+            foreach (var s  in _subPoints)
+                if (s.Sphere  != null) s.Sphere.SetActive(_visible);
+            foreach (var ip in _interactPoints)
+                if (ip.Sphere != null) ip.Sphere.SetActive(_visible);
             Status(_visible ? "Сферы показаны" : "Сферы скрыты");
         }
 
@@ -1076,6 +1198,305 @@ namespace PointEditor
                 normal     = { textColor = new Color(0.3f, 1f, 0.4f) },  // зелёный — под прицелом
             };
             _labelStyle = _helpStyle;
+        }
+
+        // ── Вкладка "Взаимодействия" в меню ──────────────────────────────────
+        private void DrawInteractTab(float pad, float itemH, float maxListH, float ptBtnH)
+        {
+            float listH = _interactPoints.Count > 0
+                ? Mathf.Min(_interactPoints.Count * itemH + 4f, maxListH)
+                : 28f;
+
+            const float CAPTURE_H = 62f;   // лейбл (24) + кнопка (30) + отступы (8)
+            float mw = 540f;
+            float mh = pad
+                     + 22f + 4f          // title + tabs
+                     + listH + 8f        // list
+                     + CAPTURE_H         // секция записанного взаимодействия
+                     + 32f + pad;        // footer buttons
+
+            float mx = (Screen.width  - mw) * 0.5f;
+            float my = (Screen.height - mh) * 0.5f;
+
+            GUI.Box(new Rect(mx - 4, my - 4, mw + 8, mh + 8), "");
+            GUI.Box(new Rect(mx, my, mw, mh), "");
+
+            float fy = my + pad;
+
+            // Заголовок + вкладки
+            GUI.Label(new Rect(mx + pad, fy, mw - pad * 4 - 280f, 22f),
+                $"Меню — Взаимодействия ({_interactPoints.Count} шт.)", _helpStyle);
+
+            Color prevBGTab = GUI.backgroundColor;
+            _btnSolidStyle.normal.textColor = _btnSolidStyle.hover.textColor =
+            _btnSolidStyle.active.textColor = _btnSolidStyle.focused.textColor = Color.black;
+
+            GUI.backgroundColor = new Color(0.45f, 0.45f, 0.45f);
+            if (GUI.Button(new Rect(mx + mw - pad - 280f, fy, 136f, 22f), "Саб-точки", _btnSolidStyle))
+                _menuTab = MenuTab.SubPoints;
+
+            GUI.backgroundColor = new Color(1f, 0.55f, 0f);
+            if (GUI.Button(new Rect(mx + mw - pad - 140f, fy, 140f, 22f), "Взаимодействия", _btnSolidStyle))
+            { /* уже на этой вкладке */ }
+
+            GUI.backgroundColor = prevBGTab;
+            fy += 26f;
+
+            // Список
+            if (_interactPoints.Count == 0)
+            {
+                GUI.Label(new Rect(mx + pad, fy, mw - pad * 2, 22f),
+                    "Нет точек взаимодействия. Нажми «Добавить здесь» рядом с объектом.", _helpStyle);
+            }
+            else
+            {
+                float innerW      = mw - pad * 2 - 16f;
+                Rect  scrollRect  = new Rect(mx + pad, fy, mw - pad * 2, listH);
+                Rect  contentRect = new Rect(0f, 0f, innerW, _interactPoints.Count * itemH);
+                _menuInteractScroll = GUI.BeginScrollView(scrollRect, _menuInteractScroll, contentRect);
+
+                for (int i = 0; i < _interactPoints.Count; i++)
+                {
+                    var    ip      = _interactPoints[i];
+                    bool   sel     = (i == _menuInteractSelIdx);
+                    bool   isLook  = (ip == _lookedAtInteract);
+                    var    itemRect = new Rect(0f, i * itemH, innerW, itemH - 2f);
+                    string oneShotMark = ip.OneShot ? " [1x]" : " [N]";
+                    string lookMark    = isLook ? "[>] " : "";
+                    string targetMark  = !string.IsNullOrEmpty(ip.TargetName) ? "⚡" : "?";
+                    string lbl         = $"  {i + 1}. {lookMark}[!{targetMark}] {ip.Description}  " +
+                                         $"r={ip.SearchRadius:F1}м{oneShotMark}  ({ip.X:F1},{ip.Z:F1})"
+                                       + (!string.IsNullOrEmpty(ip.TargetName)
+                                           ? $"  → [{ip.TargetName}]" : "");
+
+                    GUIStyle rowStyle = sel     ? _listItemSelStyle
+                                      : isLook  ? _listItemLookedStyle
+                                                : _listItemStyle;
+
+                    if (GUI.Toggle(itemRect, sel, lbl, rowStyle) != sel)
+                        _menuInteractSelIdx = sel ? -1 : i;
+                }
+                GUI.EndScrollView();
+            }
+            fy += listH + 8f;
+
+            // ── Секция: записанное взаимодействие игрока ─────────────────────────
+            {
+                var capture = WIOPatch.LastCapture;
+
+                // Фон секции
+                GUI.Box(new Rect(mx + pad - 4f, fy, mw - pad * 2 + 8f, CAPTURE_H - 4f), "");
+
+                string capLabel;
+                if (capture != null)
+                {
+                    float age  = UnityEngine.Time.time - capture.Time;
+                    capLabel   = $"⚡ Записано: [{capture.GoName}]  ({capture.CompName})" +
+                                 $"  {age:F0}с назад  pos=({capture.Position.x:F1},{capture.Position.z:F1})";
+                }
+                else
+                {
+                    capLabel = "⚡ Записано: нет  — подойди к объекту и взаимодействуй с ним (F), " +
+                               "он появится здесь";
+                }
+                GUI.Label(new Rect(mx + pad, fy + 4f, mw - pad * 2, 22f), capLabel, _helpStyle);
+
+                bool canBind = capture != null
+                            && _menuInteractSelIdx >= 0
+                            && _menuInteractSelIdx < _interactPoints.Count;
+
+                // Кнопка "Привязать"
+                Color prevBG2 = GUI.backgroundColor;
+                _btnSolidStyle.normal.textColor  = _btnSolidStyle.hover.textColor  =
+                _btnSolidStyle.active.textColor  = _btnSolidStyle.focused.textColor = Color.black;
+                GUI.backgroundColor = canBind
+                    ? new Color(1f, 0.68f, 0f)     // оранжевая — активна
+                    : new Color(0.38f, 0.38f, 0.38f); // серая — недоступна
+                GUI.enabled = canBind;
+                if (GUI.Button(new Rect(mx + pad, fy + 30f, 280f, 26f),
+                               "⚡ Привязать к выбранной точке", _btnSolidStyle))
+                {
+                    var ip = _interactPoints[_menuInteractSelIdx];
+                    ip.TargetName = capture.GoName;
+                    InteractPointDatabase.Save(_currentMapId, _interactPoints);
+                    Status($"Привязано: [{ip.Description}] → [{capture.GoName}]");
+                }
+                GUI.enabled = true;
+                GUI.backgroundColor = prevBG2;
+
+                // Кнопка "Сбросить привязку" у выбранной точки
+                bool canClear = _menuInteractSelIdx >= 0
+                             && _menuInteractSelIdx < _interactPoints.Count
+                             && !string.IsNullOrEmpty(_interactPoints[_menuInteractSelIdx].TargetName);
+                GUI.enabled = canClear;
+                if (GUI.Button(new Rect(mx + pad + 290f, fy + 30f, 160f, 26f),
+                               "✕ Сбросить привязку", _btnStyle))
+                {
+                    var ip = _interactPoints[_menuInteractSelIdx];
+                    ip.TargetName = "";
+                    InteractPointDatabase.Save(_currentMapId, _interactPoints);
+                    Status($"Привязка сброшена: [{ip.Description}]");
+                }
+                GUI.enabled = true;
+            }
+            fy += CAPTURE_H;
+
+            // Кнопки внизу
+            float btnY = my + mh - 32f - pad * 0.5f;
+            var   gw2  = Singleton<GameWorld>.Instance;
+            bool  inRaid = gw2?.MainPlayer != null && _currentMapId != null;
+
+            if (GUI.Button(new Rect(mx + pad, btnY, 180f, 28f), "+ Добавить здесь", _btnStyle))
+            {
+                if (inRaid)
+                {
+                    _menuMode = false;
+                    StartAddInteract(gw2.MainPlayer);
+                }
+                else Status("Вы не в рейде!");
+            }
+
+            bool canDel = _menuInteractSelIdx >= 0 && _menuInteractSelIdx < _interactPoints.Count;
+            GUI.enabled = canDel;
+            if (GUI.Button(new Rect(mx + pad + 190f, btnY, 190f, 28f), "✕  Удалить выбранную", _btnRedStyle))
+            {
+                var ip = _interactPoints[_menuInteractSelIdx];
+                DestroyInteractSphere(ip);
+                _interactPoints.Remove(ip);
+                InteractPointDatabase.Save(_currentMapId, _interactPoints);
+                Status($"Удалена точка взаимодействия «{ip.Description}»");
+                _menuInteractSelIdx = -1;
+            }
+            GUI.enabled = true;
+
+            if (GUI.Button(new Rect(mx + mw - pad - 120f, btnY, 120f, 28f), "Закрыть  [F10]", _btnStyle))
+                _menuMode = false;
+
+            Event ev = Event.current;
+            if (ev.type == EventType.KeyDown && ev.keyCode == KeyCode.Escape)
+            { _menuMode = false; ev.Use(); }
+        }
+
+        // ── Панель ввода: новая точка взаимодействия ─────────────────────────
+        private void DrawInteractInputPanel()
+        {
+            float pw = 480f, ph = 188f;
+            float px = (Screen.width  - pw) / 2f;
+            float py = (Screen.height - ph) / 2f;
+
+            GUI.Box(new Rect(px - 4, py - 4, pw + 8, ph + 8), "");
+            GUI.Box(new Rect(px, py, pw, ph), "");
+
+            float lh = 24f, pad = 12f, fy = py + pad;
+
+            string navStr = _pendingOnNav ? "NavMesh OK" : "вне NavMesh";
+            GUI.Label(new Rect(px + pad, fy, pw - pad * 2, lh),
+                $"Новая точка ВЗАИМОДЕЙСТВИЯ  {navStr}  ({_pendingPos.x:F1}, {_pendingPos.y:F1}, {_pendingPos.z:F1})",
+                _helpStyle);
+            fy += lh + 4f;
+
+            // Поле: описание
+            GUI.Label(new Rect(px + pad, fy, 130f, lh), "Описание:", _inputLabel);
+            string descCtrl = "pi_desc";
+            if (_focusRequest && _focusField == 0) { GUI.FocusControl(descCtrl); _focusRequest = false; }
+            GUI.SetNextControlName(descCtrl);
+            _interactInputDesc = GUI.TextField(new Rect(px + pad + 134f, fy, pw - pad * 2 - 134f, lh),
+                _interactInputDesc, 80, _inputStyle);
+            fy += lh + 8f;
+
+            // Поле: радиус поиска
+            GUI.Label(new Rect(px + pad, fy, 130f, lh), "Радиус поиска (м):", _inputLabel);
+            string radCtrl = "pi_radius";
+            if (_focusRequest && _focusField == 1) { GUI.FocusControl(radCtrl); _focusRequest = false; }
+            GUI.SetNextControlName(radCtrl);
+            _interactInputRadius = GUI.TextField(new Rect(px + pad + 134f, fy, 80f, lh),
+                _interactInputRadius, 5, _inputStyle);
+            GUI.Label(new Rect(px + pad + 222f, fy, 200f, lh), "(как далеко искать объект)", _helpStyle);
+            fy += lh + 8f;
+
+            // Кнопка: one_shot
+            GUI.Label(new Rect(px + pad, fy, 130f, lh), "Однократно:", _inputLabel);
+            Color prevBG = GUI.backgroundColor;
+            _btnSolidStyle.normal.textColor = _btnSolidStyle.hover.textColor =
+            _btnSolidStyle.active.textColor = _btnSolidStyle.focused.textColor = Color.black;
+            GUI.backgroundColor = _interactInputOneShot
+                ? new Color(0f, 0.75f, 1f) : new Color(0.5f, 0.5f, 0.5f);
+            if (GUI.Button(new Rect(px + pad + 134f, fy, 80f, lh), "Да", _btnSolidStyle))
+                _interactInputOneShot = true;
+            GUI.backgroundColor = !_interactInputOneShot
+                ? new Color(0f, 0.75f, 1f) : new Color(0.5f, 0.5f, 0.5f);
+            if (GUI.Button(new Rect(px + pad + 220f, fy, 80f, lh), "Нет", _btnSolidStyle))
+                _interactInputOneShot = false;
+            GUI.backgroundColor = prevBG;
+            GUI.Label(new Rect(px + pad + 310f, fy, 170f, lh),
+                _interactInputOneShot ? "(1 бот за рейд)" : "(каждый бот)", _helpStyle);
+            fy += lh + 12f;
+
+            if (GUI.Button(new Rect(px + pad, fy, 150f, 28f), "Добавить  [Enter]", _btnStyle))
+                ConfirmAddInteract();
+            if (GUI.Button(new Rect(px + pad + 160f, fy, 110f, 28f), "Отмена  [Esc]", _btnStyle))
+                CancelAddInteract();
+
+            HandlePanelKeys(onEnter: ConfirmAddInteract, onEscape: CancelAddInteract, tabFields: 2);
+        }
+
+        // ── Логика: точка взаимодействия ─────────────────────────────────────
+        private void StartAddInteract(Player player)
+        {
+            if (_currentMapId == null) { Status("Вы не в рейде!"); return; }
+            Vector3 pos = player.Position;
+            if (NavMesh.SamplePosition(pos, out NavMeshHit hit, 3f, NavMesh.AllAreas))
+            { pos = hit.position; _pendingOnNav = true; }
+            else { _pendingOnNav = false; }
+
+            _pendingPos           = pos;
+            _interactInputDesc    = "";
+            _interactInputRadius  = "3";
+            _interactInputOneShot = true;
+            _focusField           = 0;
+            _focusRequest         = true;
+            _interactInputMode    = true;
+        }
+
+        private void ConfirmAddInteract()
+        {
+            _interactInputMode = false;
+            string desc = _interactInputDesc.Trim();
+            if (desc.Length == 0) desc = $"Объект_{_nextInteractIndex}";
+
+            float radius = 3f;
+            float.TryParse(_interactInputRadius.Replace(",", "."),
+                System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out radius);
+            if (radius < 0.5f) radius = 0.5f;
+
+            var ip = new InteractPointData
+            {
+                Id          = $"interact_{_currentMapId}_{_nextInteractIndex}",
+                Map         = _currentMapId,
+                Description = desc,
+                SearchRadius = radius,
+                OneShot     = _interactInputOneShot,
+                X = _pendingPos.x, Y = _pendingPos.y, Z = _pendingPos.z,
+                OnNavMesh   = _pendingOnNav,
+            };
+            _nextInteractIndex++;
+
+            ip.Sphere = CreateSphere(ip.Position, SPHERE_SCALE * 0.85f, $"PEI_{ip.Id}");
+            ip.Label  = BillboardLabel.Create(ip.Position, ip.Sphere.transform);
+            _interactPoints.Add(ip);
+            InteractPointDatabase.Save(_currentMapId, _interactPoints);
+            Status($"+ Взаимодействие «{desc}»  r={radius:F1}м  " +
+                   (_interactInputOneShot ? "1x" : "Nx") +
+                   (_pendingOnNav ? "  NavMesh OK" : "  вне NavMesh"));
+        }
+
+        private void CancelAddInteract() { _interactInputMode = false; Status("Отменено"); }
+
+        private void DestroyInteractSphere(InteractPointData ip)
+        {
+            if (ip.Sphere != null) { Destroy(ip.Sphere); ip.Sphere = null; }
+            ip.Label = null;
         }
 
         private static Material MakeMat(Color color)

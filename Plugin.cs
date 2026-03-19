@@ -1,6 +1,7 @@
 using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
+using HarmonyLib;
 using System.IO;
 using System.Reflection;
 using UnityEngine;
@@ -54,6 +55,10 @@ namespace PointEditor
                 "Удалить ближайшую САБ-ТОЧКУ (< 5м)");
 
             gameObject.AddComponent<PointEditorBehaviour>();
+
+            // Harmony-патч: перехват WorldInteractiveObject.Interact() для записи объектов
+            var harmony = new Harmony("com.pointeditor.mod");
+            WIOPatch.TryPatch(harmony);
 
             Log.LogInfo($"[PointEditor] Loaded!");
             Log.LogInfo($"[PointEditor] F6=скрыть  F7=точка  F8=удалить точку  F9=саб  F10=меню саб  F11=удалить саб");
